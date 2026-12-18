@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException, Header
+from fastapi.responses import HTMLResponse
 from typing import Optional, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -8,6 +9,62 @@ import psycopg2
 
 load_dotenv()
 app = FastAPI(title="Hakim Shared Services", version="0.2.0")
+
+@app.get("/", response_class=HTMLResponse)
+def root():
+    return """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hakim Shared Services</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+           background: #070B0C; color: #FDFBF7; margin: 0; padding: 40px 20px;
+           display: flex; justify-content: center; }
+    .card { max-width: 640px; background: #0D1315; border: 1px solid #D9AA5A;
+            border-radius: 20px; padding: 36px; box-shadow: 0 20px 60px rgba(0,0,0,.4); }
+    h1 { margin: 0 0 6px; color: #F6DF9F; font-size: 26px; letter-spacing: .02em; }
+    .sub { color: #EBC67A; font-size: 12px; letter-spacing: .15em;
+           text-transform: uppercase; margin-bottom: 24px; }
+    p { color: #b8b8b8; line-height: 1.6; font-size: 14px; }
+    .links { display: grid; gap: 10px; margin-top: 24px; }
+    a { display: block; padding: 14px 18px; background: rgba(217,170,90,.08);
+        border: 1px solid rgba(217,170,90,.3); border-radius: 12px;
+        color: #F6DF9F; text-decoration: none; font-weight: 600;
+        font-size: 14px; transition: all .2s; }
+    a:hover { background: rgba(217,170,90,.18); border-color: #D9AA5A; }
+    a span { display: block; font-size: 11px; color: #888; font-weight: 400;
+             margin-top: 3px; }
+    .footer { margin-top: 24px; padding-top: 20px;
+              border-top: 1px solid rgba(217,170,90,.2);
+              color: #666; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Hakim Shared Services</h1>
+    <div class="sub">Sprint 1 · HMG-side API</div>
+    <p>Identity, provider approval, consent, and audit services for the Hakim ICDN
+       platform. Medrafa's clinical services (OPD, LAB) call these over REST.</p>
+    <div class="links">
+      <a href="/docs">Swagger UI — interactive API docs
+        <span>Try every endpoint from the browser</span></a>
+      <a href="/openapi.json">OpenAPI 3.1 spec
+        <span>Machine-readable specification for Medrafa's integration</span></a>
+      <a href="/health">Health check
+        <span>Is the service up?</span></a>
+      <a href="/health/db">Database health
+        <span>Neon Postgres connectivity + patient count</span></a>
+    </div>
+    <div class="footer">
+      Hakim Medical Group PLC · Sprint 1 (Dec 2026) · Built with FastAPI + Neon Postgres
+    </div>
+  </div>
+</body>
+</html>
+"""
 
 # ---------- helpers ----------
 
