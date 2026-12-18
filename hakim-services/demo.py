@@ -11,7 +11,8 @@ Run:
     python demo.py                         # hits live URL
     python demo.py http://localhost:8000   # hits local server
 """
-import sys from datetime import datetime
+import sys 
+from datetime import datetime
 import json
 import requests
 
