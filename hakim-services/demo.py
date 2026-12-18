@@ -11,7 +11,7 @@ Run:
     python demo.py                         # hits live URL
     python demo.py http://localhost:8000   # hits local server
 """
-import sys
+import sys from datetime import datetime
 import json
 import requests
 
@@ -91,7 +91,7 @@ def main():
         "address": "Demo St 1",
         "phone": "+251911777777",
         "email": "demo@clinic.et",
-        "licence_number": "LIC-DEMO-" + hakim_id[-6:],  # unique per run
+        "licence_number": "LIC-DEMO-" + str(int(datetime.now().timestamp())),
         "licence_expiry": "2029-12-31",
         "services": ["GP", "Lab"],
     })
@@ -118,6 +118,9 @@ def main():
     print(f"   blocked with {r.status_code}: {r.json().get('detail')}")
 
     step("3.2 POST /consent/request — receptionist asks, patient gets SMS code")
+    # Clean up any leftover approval from a previous run (idempotent retry)
+    requests.post(f"{BASE}/consent/withdraw", json={
+        "patient_hakim_id": hakim_id, "provider_id": provider_id})
     r = requests.post(f"{BASE}/consent/request", json={
         "patient_hakim_id": hakim_id, "provider_id": provider_id})
     data = check(r)
