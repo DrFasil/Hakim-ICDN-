@@ -1,5 +1,5 @@
 from fastapi import FastAPI, HTTPException, Header
-from typing import Optional
+from typing import Optional, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import os, random, string, json
@@ -70,7 +70,7 @@ class RegisterStart(BaseModel):
     phone: str = Field(min_length=5, max_length=20)
     preferred_language: str = Field(pattern="^(English|Amharic|Afan Oromo)$")
 
-    
+
 class RegisterVerify(BaseModel):
     otp_id: int
     code: str = Field(min_length=6, max_length=6)
@@ -211,7 +211,8 @@ def search_patients(q: str, x_actor_role: str = Header(default="system")):
         cur.close(); conn.close()
 
 @app.get("/patients/{hakim_id}")
-def get_patient(hakim_id: str, x_actor_role: str = Header(default="system")):
+def get_patient(hakim_id: str, x_actor_role: str = Header(default="system"),
+                x_provider_id: Optional[int] = Header(default=None)):
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute(
@@ -223,8 +224,26 @@ def get_patient(hakim_id: str, x_actor_role: str = Header(default="system")):
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Patient not found")
-        log_access(cur, row[0], "view", actor_role=x_actor_role,
-                   resource_type="patient", resource_id=row[0])
+
+        patient_id = row[0]
+
+        # TEC-03: provider roles must have consent
+        provider_roles = {"doctor", "nurse", "receptionist", "lab_technologist"}
+        if x_actor_role in provider_roles:
+            if x_provider_id is None:
+                raise HTTPException(status_code=400, detail="X-Provider-Id header required for provider roles")
+            cur.execute(
+                """SELECT id, approved_by_code FROM provider_approvals
+                   WHERE patient_id = %s AND provider_id = %s AND withdrawn_at IS NULL""",
+                (patient_id, x_provider_id)
+            )
+            approval = cur.fetchone()
+            if not approval:
+                raise HTTPException(status_code=403, detail="Provider does not have access to this patient")
+
+        log_access(cur, patient_id, "view", actor_role=x_actor_role,
+                   provider_id=x_provider_id,
+                   resource_type="patient", resource_id=patient_id)
         conn.commit()
         return {
             "id": row[0], "hakim_id": row[1], "full_name": row[2],
@@ -239,6 +258,8 @@ def get_patient(hakim_id: str, x_actor_role: str = Header(default="system")):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
+
+
 
 # ---------- PAT-06: duplicate matching ----------
 
@@ -266,5 +287,458 @@ def check_duplicates(full_name: str, sex: str, date_of_birth: str, phone: str):
                               and c[5] == phone)
                 })
         return {"candidates": possible}
+    finally:
+        cur.close(); conn.close()
+
+
+# ============================================================
+# PRV-01 + PRV-02: provider registration and approval
+# ============================================================
+
+class ProviderRegister(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    type: str = Field(pattern="^(Clinic|Hospital|Laboratory)$")
+    owner_name: str = Field(min_length=1, max_length=200)
+    region: str = Field(min_length=1, max_length=100)
+    town: str = Field(min_length=1, max_length=100)
+    address: Optional[str] = None
+    phone: str = Field(min_length=5, max_length=20)
+    email: Optional[str] = None
+    licence_number: str = Field(min_length=1, max_length=100)
+    licence_expiry: str  # YYYY-MM-DD
+    services: List[str] = []
+
+class ProviderReject(BaseModel):
+    reason: str = Field(min_length=1)
+
+@app.post("/providers/register")
+def provider_register(body: ProviderRegister):
+    # validate licence expiry
+    try:
+        expiry = datetime.strptime(body.licence_expiry, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid licence_expiry. Use YYYY-MM-DD")
+    if expiry < datetime.now().date():
+        raise HTTPException(status_code=422, detail="Licence has expired")
+
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM providers WHERE licence_number = %s", (body.licence_number,))
+        if cur.fetchone():
+            raise HTTPException(status_code=409, detail="This licence is already registered. Contact HMG.")
+
+        ref = "PRV-" + str(datetime.now().year) + "-" + f"{random.randint(0, 999999):06d}"
+        cur.execute(
+            """INSERT INTO providers
+               (name, type, owner_name, region, town, address, phone, email,
+                licence_number, licence_expiry, services, reference_number)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING id""",
+            (body.name, body.type, body.owner_name, body.region, body.town,
+             body.address, body.phone, body.email, body.licence_number,
+             expiry, json.dumps(body.services), ref)
+        )
+        provider_id = cur.fetchone()[0]
+        conn.commit()
+        return {
+            "provider_id": provider_id,
+            "reference_number": ref,
+            "status": "Submitted",
+            "message": "Waiting for approval",
+            "_dev_sms": f"Reference {ref} — submitted to HMG."
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/providers")
+def list_providers(status: Optional[str] = None, x_actor_role: str = Header(default="system")):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        if status:
+            cur.execute(
+                """SELECT id, name, type, town, licence_number, licence_expiry,
+                          status, reference_number, submitted_at
+                   FROM providers WHERE status = %s ORDER BY submitted_at ASC""",
+                (status,)
+            )
+        else:
+            cur.execute(
+                """SELECT id, name, type, town, licence_number, licence_expiry,
+                          status, reference_number, submitted_at
+                   FROM providers ORDER BY submitted_at ASC"""
+            )
+        rows = cur.fetchall()
+        return {"count": len(rows), "results": [
+            {"id": r[0], "name": r[1], "type": r[2], "town": r[3],
+             "licence_number": r[4], "licence_expiry": str(r[5]),
+             "status": r[6], "reference_number": r[7], "submitted_at": str(r[8])}
+            for r in rows
+        ]}
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/providers/{provider_id}")
+def get_provider(provider_id: int, x_actor_role: str = Header(default="system")):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, name, type, owner_name, region, town, address, phone, email,
+                      licence_number, licence_expiry, services, status, reference_number,
+                      submitted_at, approved_by, approved_at, rejection_reason
+               FROM providers WHERE id = %s""",
+            (provider_id,)
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        return {
+            "id": row[0], "name": row[1], "type": row[2], "owner_name": row[3],
+            "region": row[4], "town": row[5], "address": row[6], "phone": row[7],
+            "email": row[8], "licence_number": row[9], "licence_expiry": str(row[10]),
+            "services": row[11], "status": row[12], "reference_number": row[13],
+            "submitted_at": str(row[14]), "approved_by": row[15],
+            "approved_at": str(row[16]) if row[16] else None,
+            "rejection_reason": row[17]
+        }
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/providers/{provider_id}/approve")
+def approve_provider(provider_id: int, x_actor_role: str = Header(default="system")):
+    if x_actor_role != "hmg_officer":
+        raise HTTPException(status_code=403, detail="Only HMG network officers can approve providers")
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, status FROM providers WHERE id = %s", (provider_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        if row[1] != "Submitted":
+            raise HTTPException(status_code=400, detail=f"Cannot approve provider with status '{row[1]}'")
+        cur.execute(
+            "UPDATE providers SET status = 'Active', approved_at = NOW() WHERE id = %s",
+            (provider_id,)
+        )
+        conn.commit()
+        return {"provider_id": provider_id, "status": "Active", "message": "Provider approved"}
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/providers/{provider_id}/reject")
+def reject_provider(provider_id: int, body: ProviderReject, x_actor_role: str = Header(default="system")):
+    if x_actor_role != "hmg_officer":
+        raise HTTPException(status_code=403, detail="Only HMG network officers can reject providers")
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, status FROM providers WHERE id = %s", (provider_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        if row[1] != "Submitted":
+            raise HTTPException(status_code=400, detail=f"Cannot reject provider with status '{row[1]}'")
+        cur.execute(
+            "UPDATE providers SET status = 'Rejected', rejection_reason = %s WHERE id = %s",
+            (body.reason, provider_id)
+        )
+        conn.commit()
+        return {"provider_id": provider_id, "status": "Rejected", "reason": body.reason}
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ============================================================
+# PAT-04 + PAT-05: patient approves provider by code + withdrawal
+# ============================================================
+
+class ConsentRequest(BaseModel):
+    patient_hakim_id: str
+    provider_id: int
+
+class ConsentVerify(BaseModel):
+    otp_id: int
+    code: str = Field(min_length=6, max_length=6)
+
+class ConsentWithdraw(BaseModel):
+    patient_hakim_id: str
+    provider_id: int
+
+class VisitOnlyRegistration(BaseModel):
+    patient_hakim_id: str
+    provider_id: int
+    reason: str = "Patient cannot receive SMS"
+
+@app.post("/consent/request")
+def consent_request(body: ConsentRequest):
+    """Provider asks to open a patient's record. Sends a code by SMS to the patient."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, phone, full_name, preferred_language FROM patients
+               WHERE hakim_id = %s""",
+            (body.patient_hakim_id,)
+        )
+        p = cur.fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="Patient not found")
+
+        cur.execute(
+            "SELECT id, name, status FROM providers WHERE id = %s",
+            (body.provider_id,)
+        )
+        prov = cur.fetchone()
+        if not prov:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        if prov[2] != "Active":
+            raise HTTPException(status_code=400, detail=f"Provider is not Active (status={prov[2]})")
+
+        patient_id, phone, patient_name, lang = p
+        provider_id, provider_name, _ = prov
+
+        # If already approved and not withdrawn, return early
+        cur.execute(
+            """SELECT id FROM provider_approvals
+               WHERE patient_id = %s AND provider_id = %s AND withdrawn_at IS NULL""",
+            (patient_id, provider_id)
+        )
+        if cur.fetchone():
+            raise HTTPException(status_code=409, detail="Provider already has access")
+
+        code = generate_code()
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+        payload = json.dumps({
+            "patient_id": patient_id,
+            "provider_id": provider_id,
+            "provider_name": provider_name,
+        })
+        cur.execute(
+            """INSERT INTO otp_codes (phone, code, purpose, payload, expires_at)
+               VALUES (%s, %s, 'provider_access', %s, %s) RETURNING id""",
+            (phone, code, payload, expires_at)
+        )
+        otp_id = cur.fetchone()[0]
+        conn.commit()
+        return {
+            "otp_id": otp_id,
+            "message": f"Code sent to patient's phone. Provider: {provider_name}",
+            "_dev_code": code,
+            "_dev_phone": phone,
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/consent/verify")
+def consent_verify(body: ConsentVerify):
+    """Patient gives the code to the receptionist → provider gets access."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, code, purpose, payload, expires_at, used, attempts
+               FROM otp_codes WHERE id = %s""",
+            (body.otp_id,)
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="OTP not found")
+        otp_id, code, purpose, payload, expires_at, used, attempts = row
+
+        if purpose != "provider_access":
+            raise HTTPException(status_code=400, detail="Wrong OTP purpose")
+        if used:
+            raise HTTPException(status_code=400, detail="OTP already used")
+        if attempts >= 5:
+            raise HTTPException(status_code=429, detail="Too many attempts")
+        if expires_at < datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="OTP expired")
+        if body.code != code:
+            cur.execute("UPDATE otp_codes SET attempts = attempts + 1 WHERE id = %s", (otp_id,))
+            conn.commit()
+            raise HTTPException(status_code=401, detail="Wrong code")
+
+        cur.execute("UPDATE otp_codes SET used = TRUE WHERE id = %s", (otp_id,))
+
+        data = payload
+        patient_id = data["patient_id"]
+        provider_id = data["provider_id"]
+        provider_name = data["provider_name"]
+
+        # Upsert — if withdrawn previously, re-activate
+        cur.execute(
+            """INSERT INTO provider_approvals (patient_id, provider_id, approved_by_code)
+               VALUES (%s, %s, TRUE)
+               ON CONFLICT (patient_id, provider_id)
+               DO UPDATE SET withdrawn_at = NULL, approved_at = NOW(), approved_by_code = TRUE
+               RETURNING id""",
+            (patient_id, provider_id)
+        )
+        approval_id = cur.fetchone()[0]
+        conn.commit()
+        return {
+            "approval_id": approval_id,
+            "patient_id": patient_id,
+            "provider_id": provider_id,
+            "provider_name": provider_name,
+            "message": "Provider approved. Access granted.",
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/consent/withdraw")
+def consent_withdraw(body: ConsentWithdraw):
+    """Patient withdraws a provider's approval."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM patients WHERE hakim_id = %s", (body.patient_hakim_id,))
+        p = cur.fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="Patient not found")
+        patient_id = p[0]
+
+        cur.execute(
+            """UPDATE provider_approvals
+               SET withdrawn_at = NOW()
+               WHERE patient_id = %s AND provider_id = %s AND withdrawn_at IS NULL
+               RETURNING id""",
+            (patient_id, body.provider_id)
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="No active approval found")
+        conn.commit()
+        return {"approval_id": row[0], "status": "Withdrawn",
+                "message": "Provider can no longer open this patient's record"}
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/consent/visit-only")
+def consent_visit_only(body: VisitOnlyRegistration):
+    """Register a patient for THIS visit only when they cannot receive SMS."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM patients WHERE hakim_id = %s", (body.patient_hakim_id,))
+        p = cur.fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="Patient not found")
+        patient_id = p[0]
+
+        cur.execute("SELECT id, status FROM providers WHERE id = %s", (body.provider_id,))
+        prov = cur.fetchone()
+        if not prov:
+            raise HTTPException(status_code=404, detail="Provider not found")
+
+        cur.execute(
+            """INSERT INTO provider_approvals (patient_id, provider_id, approved_by_code)
+               VALUES (%s, %s, FALSE)
+               ON CONFLICT (patient_id, provider_id)
+               DO UPDATE SET withdrawn_at = NULL, approved_at = NOW(), approved_by_code = FALSE
+               RETURNING id""",
+            (patient_id, body.provider_id)
+        )
+        approval_id = cur.fetchone()[0]
+        conn.commit()
+        return {
+            "approval_id": approval_id,
+            "status": "Hakim ID not confirmed",
+            "message": "Registered for this visit only — no data from other providers will be shown",
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/patients/{hakim_id}/access-log")
+def patient_access_log(hakim_id: str):
+    """PAT-05: patient sees who opened their record (role only, not staff name)."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM patients WHERE hakim_id = %s", (hakim_id,))
+        p = cur.fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="Patient not found")
+        patient_id = p[0]
+
+        cur.execute(
+            """SELECT al.id, COALESCE(pr.name, 'Unknown provider'), al.actor_role,
+                      al.action, al.timestamp
+               FROM access_log al
+               LEFT JOIN providers pr ON pr.id = al.provider_id
+               WHERE al.patient_id = %s
+               ORDER BY al.timestamp DESC
+               LIMIT 100""",
+            (patient_id,)
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return {"entries": [], "message": "No activity yet."}
+        return {"entries": [
+            {"id": r[0], "provider": r[1], "actor_role": r[2],
+             "action": r[3], "timestamp": str(r[4])}
+            for r in rows
+        ]}
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/consent/check")
+def consent_check(patient_hakim_id: str, provider_id: int):
+    """Helper: does this provider currently have access to this patient?"""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM patients WHERE hakim_id = %s", (patient_hakim_id,))
+        p = cur.fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="Patient not found")
+        patient_id = p[0]
+        cur.execute(
+            """SELECT id, approved_by_code FROM provider_approvals
+               WHERE patient_id = %s AND provider_id = %s AND withdrawn_at IS NULL""",
+            (patient_id, provider_id)
+        )
+        row = cur.fetchone()
+        return {
+            "approved": row is not None,
+            "approval_id": row[0] if row else None,
+            "approved_by_code": row[1] if row else None,
+            "note": ("Hakim ID not confirmed — visit only" if (row and not row[1]) else None)
+        }
     finally:
         cur.close(); conn.close()
