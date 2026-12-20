@@ -1,4 +1,5 @@
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi.security import APIKeyHeader
 from fastapi.responses import HTMLResponse
 from typing import Optional, List
 from pydantic import BaseModel, Field
@@ -8,7 +9,21 @@ from datetime import datetime, timedelta, timezone
 import psycopg2
 
 load_dotenv()
-app = FastAPI(title="Hakim Shared Services", version="0.2.0")
+
+API_KEY = os.getenv("API_KEY")
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+def require_api_key(x_api_key: str = Depends(api_key_header)):
+    if not API_KEY:
+        raise HTTPException(status_code=500, detail="Server API_KEY not configured")
+    if not x_api_key or x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+
+app = FastAPI(
+    title="Hakim Shared Services",
+    version="0.3.0",
+    dependencies=[Depends(require_api_key)],
+)
 
 @app.get("/", response_class=HTMLResponse)
 def root():
@@ -100,6 +115,19 @@ def log_access(cur, patient_id, action, actor_role=None, provider_id=None,
         (patient_id, actor_role, provider_id, action, resource_type, resource_id)
     )
 
+def send_otp_sms(phone: str, code: str, language: str) -> dict:
+    """
+    Single entry point for SMS delivery (TEC-02).
+    
+    MOCK — returns the code in the response for testing.
+    When Medrafa's SMS service (HKM-41) is ready, replace the body of
+    this function with an HTTP call to their API. No other code changes needed.
+    """
+    return {
+        "_dev_code": code,
+        "_dev_sms": f"Would send to {phone} ({language})"
+    }
+
 # ---------- health ----------
 
 @app.get("/health")
@@ -132,7 +160,7 @@ class RegisterVerify(BaseModel):
     otp_id: int
     code: str = Field(min_length=6, max_length=6)
 
-@app.post("/patients/register/start")
+@app.post("/patients/register/start", tags=["PAT-01"])
 def register_start(body: RegisterStart):
     # validate DOB
     if body.date_of_birth:
@@ -157,7 +185,8 @@ def register_start(body: RegisterStart):
         )
         otp_id = cur.fetchone()[0]
         conn.commit()
-        return {"otp_id": otp_id, "message": "OTP sent", "_dev_code": code}
+        sms = send_otp_sms(body.phone, code, body.preferred_language)
+        return {"otp_id": otp_id, "message": "OTP sent", **sms}
     except HTTPException:
         conn.rollback(); raise
     except Exception as e:
@@ -166,7 +195,7 @@ def register_start(body: RegisterStart):
     finally:
         cur.close(); conn.close()
 
-@app.post("/patients/register/verify")
+@app.post("/patients/register/verify", tags=["PAT-01"])
 def register_verify(body: RegisterVerify):
     conn = get_db(); cur = conn.cursor()
     try:
@@ -246,8 +275,11 @@ def register_verify(body: RegisterVerify):
 
 # ---------- PAT-01: search + get ----------
 
-@app.get("/patients")
-def search_patients(q: str, x_actor_role: str = Header(default="system")):
+@app.get("/patients", tags=["PAT-01"])
+def search_patients(q: str, x_actor_role: Optional[str] = Header(default=None)):
+    if x_actor_role is None:
+        raise HTTPException(status_code=403, detail="X-Actor-Role header required")
+
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute(
@@ -267,9 +299,15 @@ def search_patients(q: str, x_actor_role: str = Header(default="system")):
     finally:
         cur.close(); conn.close()
 
-@app.get("/patients/{hakim_id}")
-def get_patient(hakim_id: str, x_actor_role: str = Header(default="system"),
-                x_provider_id: Optional[int] = Header(default=None)):
+@app.get("/patients/{hakim_id}", tags=["PAT-01"])
+def get_patient(
+    hakim_id: str,
+    x_actor_role: Optional[str] = Header(default=None),
+    x_provider_id: Optional[int] = Header(default=None),
+):
+    if x_actor_role is None:
+        raise HTTPException(status_code=403, detail="X-Actor-Role header required")
+
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute(
@@ -316,11 +354,9 @@ def get_patient(hakim_id: str, x_actor_role: str = Header(default="system"),
     finally:
         cur.close(); conn.close()
 
-
-
 # ---------- PAT-06: duplicate matching ----------
 
-@app.get("/duplicates/check")
+@app.get("/duplicates/check", tags=["PAT-06"])
 def check_duplicates(full_name: str, sex: str, date_of_birth: str, phone: str):
     conn = get_db(); cur = conn.cursor()
     try:
@@ -368,7 +404,7 @@ class ProviderRegister(BaseModel):
 class ProviderReject(BaseModel):
     reason: str = Field(min_length=1)
 
-@app.post("/providers/register")
+@app.post("/providers/register", tags=["PRV-01,PRV-02"])
 def provider_register(body: ProviderRegister):
     # validate licence expiry
     try:
@@ -412,8 +448,8 @@ def provider_register(body: ProviderRegister):
         cur.close(); conn.close()
 
 
-@app.get("/providers")
-def list_providers(status: Optional[str] = None, x_actor_role: str = Header(default="system")):
+@app.get("/providers", tags=["PRV-01,PRV-02"])
+def list_providers(status: Optional[str] = None, x_actor_role: Optional[str] = Header(default=None)):
     conn = get_db(); cur = conn.cursor()
     try:
         if status:
@@ -440,8 +476,8 @@ def list_providers(status: Optional[str] = None, x_actor_role: str = Header(defa
         cur.close(); conn.close()
 
 
-@app.get("/providers/{provider_id}")
-def get_provider(provider_id: int, x_actor_role: str = Header(default="system")):
+@app.get("/providers/{provider_id}", tags=["PRV-01,PRV-02"])
+def get_provider(provider_id: int, x_actor_role: Optional[str] = Header(default=None)):
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute(
@@ -467,8 +503,8 @@ def get_provider(provider_id: int, x_actor_role: str = Header(default="system"))
         cur.close(); conn.close()
 
 
-@app.post("/providers/{provider_id}/approve")
-def approve_provider(provider_id: int, x_actor_role: str = Header(default="system")):
+@app.post("/providers/{provider_id}/approve", tags=["PRV-01,PRV-02"])
+def approve_provider(provider_id: int, x_actor_role: Optional[str] = Header(default=None)):
     if x_actor_role != "hmg_officer":
         raise HTTPException(status_code=403, detail="Only HMG network officers can approve providers")
     conn = get_db(); cur = conn.cursor()
@@ -494,8 +530,8 @@ def approve_provider(provider_id: int, x_actor_role: str = Header(default="syste
         cur.close(); conn.close()
 
 
-@app.post("/providers/{provider_id}/reject")
-def reject_provider(provider_id: int, body: ProviderReject, x_actor_role: str = Header(default="system")):
+@app.post("/providers/{provider_id}/reject", tags=["PRV-01,PRV-02"])
+def reject_provider(provider_id: int, body: ProviderReject, x_actor_role: Optional[str] = Header(default=None)):
     if x_actor_role != "hmg_officer":
         raise HTTPException(status_code=403, detail="Only HMG network officers can reject providers")
     conn = get_db(); cur = conn.cursor()
@@ -542,7 +578,7 @@ class VisitOnlyRegistration(BaseModel):
     provider_id: int
     reason: str = "Patient cannot receive SMS"
 
-@app.post("/consent/request")
+@app.post("/consent/request", tags=["PAT-04"])
 def consent_request(body: ConsentRequest):
     """Provider asks to open a patient's record. Sends a code by SMS to the patient."""
     conn = get_db(); cur = conn.cursor()
@@ -592,11 +628,12 @@ def consent_request(body: ConsentRequest):
         )
         otp_id = cur.fetchone()[0]
         conn.commit()
+        sms = send_otp_sms(phone, code, lang)
         return {
             "otp_id": otp_id,
             "message": f"Code sent to patient's phone. Provider: {provider_name}",
-            "_dev_code": code,
             "_dev_phone": phone,
+            **sms,
         }
     except HTTPException:
         conn.rollback(); raise
@@ -607,7 +644,7 @@ def consent_request(body: ConsentRequest):
         cur.close(); conn.close()
 
 
-@app.post("/consent/verify")
+@app.post("/consent/verify", tags=["PAT-04"])
 def consent_verify(body: ConsentVerify):
     """Patient gives the code to the receptionist → provider gets access."""
     conn = get_db(); cur = conn.cursor()
@@ -669,7 +706,7 @@ def consent_verify(body: ConsentVerify):
         cur.close(); conn.close()
 
 
-@app.post("/consent/withdraw")
+@app.post("/consent/withdraw", tags=["PAT-05"])
 def consent_withdraw(body: ConsentWithdraw):
     """Patient withdraws a provider's approval."""
     conn = get_db(); cur = conn.cursor()
@@ -702,7 +739,7 @@ def consent_withdraw(body: ConsentWithdraw):
         cur.close(); conn.close()
 
 
-@app.post("/consent/visit-only")
+@app.post("/consent/visit-only", tags=["PAT-04"])
 def consent_visit_only(body: VisitOnlyRegistration):
     """Register a patient for THIS visit only when they cannot receive SMS."""
     conn = get_db(); cur = conn.cursor()
@@ -742,7 +779,7 @@ def consent_visit_only(body: VisitOnlyRegistration):
         cur.close(); conn.close()
 
 
-@app.get("/patients/{hakim_id}/access-log")
+@app.get("/patients/{hakim_id}/access-log", tags=["PAT-07"])
 def patient_access_log(hakim_id: str):
     """PAT-05: patient sees who opened their record (role only, not staff name)."""
     conn = get_db(); cur = conn.cursor()
