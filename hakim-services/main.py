@@ -1,6 +1,9 @@
 from fastapi import FastAPI, HTTPException, Header, Depends
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import HTMLResponse
+import jwt as pyjwt
+import hashlib
+import secrets as pysecrets
 from typing import Optional, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -834,5 +837,589 @@ def consent_check(patient_hakim_id: str, provider_id: int):
             "approved_by_code": row[1] if row else None,
             "note": ("Hakim ID not confirmed — visit only" if (row and not row[1]) else None)
         }
+    finally:
+        cur.close(); conn.close()
+
+# ============================================================
+# STAFF SIGN-IN (v1.3): PIN + SMS, JWT, override
+# ============================================================
+
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-me")
+JWT_ALGO = "HS256"
+JWT_STAFF_TTL_MIN = 480      # 8 hours working day
+JWT_SETPIN_TTL_MIN = 10      # 10 min to enter new PIN after SMS
+PIN_ATTEMPTS_MAX = 5
+LOCKOUT_MINUTES = 30
+OVERRIDE_TTL_MIN = 30
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def hash_pin(pin: str) -> str:
+    salt = pysecrets.token_hex(16)
+    digest = hashlib.sha256((salt + pin).encode()).hexdigest()
+    return f"{salt}${digest}"
+
+
+def check_pin(pin: str, stored: str) -> bool:
+    if not stored:
+        return False
+    try:
+        salt, digest = stored.split("$", 1)
+        return hashlib.sha256((salt + pin).encode()).hexdigest() == digest
+    except Exception:
+        return False
+
+
+def create_token(staff_id: int, provider_id: int, role: str,
+                 purpose: str = "staff_token",
+                 ttl_min: int = JWT_STAFF_TTL_MIN) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "staff_id": staff_id,
+        "provider_id": provider_id,
+        "role": role,
+        "purpose": purpose,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=ttl_min)).timestamp()),
+    }
+    return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+
+def verify_token(token: str) -> Optional[dict]:
+    try:
+        return pyjwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+    except Exception:
+        return None
+
+
+def get_current_staff(
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme)
+) -> dict:
+    if not creds:
+        raise HTTPException(401, "Missing Authorization: Bearer <token>")
+    payload = verify_token(creds.credentials)
+    if not payload or payload.get("purpose") != "staff_token":
+        raise HTTPException(401, "Invalid or expired token")
+    return payload
+
+
+def get_caller(
+    x_actor_role: Optional[str] = Header(default=None),
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> dict:
+    """Identify caller: staff JWT first, then X-Actor-Role: hmg_officer header."""
+    if creds:
+        payload = verify_token(creds.credentials)
+        if payload and payload.get("purpose") == "staff_token":
+            return {
+                "role": payload["role"],
+                "staff_id": payload["staff_id"],
+                "provider_id": payload["provider_id"],
+                "source": "jwt",
+            }
+    if x_actor_role == "hmg_officer":
+        return {"role": "hmg_officer", "staff_id": None, "provider_id": None,
+                "source": "header"}
+    raise HTTPException(401,
+        "Authentication required: send Authorization: Bearer <jwt> "
+        "or X-Actor-Role: hmg_officer")
+
+
+# ---------- Setup (Medrafa / PRV-03 calls this) ----------
+
+class StaffSetup(BaseModel):
+    staff_id: int
+    provider_id: int
+    phone: str = Field(min_length=5, max_length=20)
+    role: str = Field(pattern="^(Administrator|Receptionist|Nurse|Doctor|Lab Technologist)$")
+
+
+@app.post("/staff/auth/setup", tags=["staff-auth"])
+def staff_auth_setup(body: StaffSetup):
+    """Create or update staff_auth row for a staff member (Medrafa's PRV-03 calls this)."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """INSERT INTO staff_auth (staff_id, provider_id, phone, role)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (staff_id) DO UPDATE
+               SET phone = EXCLUDED.phone,
+                   role = EXCLUDED.role,
+                   provider_id = EXCLUDED.provider_id
+               RETURNING id""",
+            (body.staff_id, body.provider_id, body.phone, body.role),
+        )
+        row_id = cur.fetchone()[0]
+        conn.commit()
+        return {
+            "staff_auth_id": row_id,
+            "staff_id": body.staff_id,
+            "pin_set": False,
+            "message": "Staff auth record created. Staff must sign in to set PIN.",
+        }
+    except Exception as e:
+        conn.rollback(); raise HTTPException(500, str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ---------- Step 1: start (phone + PIN, or phone only for first sign-in) ----------
+
+class StaffStart(BaseModel):
+    phone: str = Field(min_length=5, max_length=20)
+    pin: Optional[str] = None
+
+
+@app.post("/staff/auth/start", tags=["staff-auth"])
+def staff_auth_start(body: StaffStart):
+    """First factor of sign-in. If PIN is set, verifies PIN (5 wrong → 30-min lock).
+    Then sends SMS code. If PIN not set, skips PIN (first sign-in)."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, staff_id, provider_id, role, pin_hash, pin_set,
+                      failed_pin_attempts, locked_until
+               FROM staff_auth WHERE phone = %s""",
+            (body.phone,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Staff account not found for this phone")
+        sid, staff_id, provider_id, role, pin_hash, pin_set, failed, locked_until = row
+
+        # Check lockout
+        if locked_until and locked_until > datetime.now(timezone.utc):
+            mins = int((locked_until - datetime.now(timezone.utc)).total_seconds() / 60)
+            raise HTTPException(429, f"Account locked for {mins} more minutes")
+
+        if pin_set:
+            # Normal sign-in: PIN required and must be correct
+            if not body.pin:
+                raise HTTPException(422, "PIN is required")
+            if len(body.pin) != 6 or not body.pin.isdigit():
+                raise HTTPException(422, "PIN must be 6 digits")
+            if not check_pin(body.pin, pin_hash):
+                failed += 1
+                if failed >= PIN_ATTEMPTS_MAX:
+                    lock_until = datetime.now(timezone.utc) + timedelta(minutes=LOCKOUT_MINUTES)
+                    cur.execute(
+                        "UPDATE staff_auth SET failed_pin_attempts=%s, locked_until=%s WHERE id=%s",
+                        (failed, lock_until, sid),
+                    )
+                    conn.commit()
+                    raise HTTPException(429,
+                        "Too many wrong PINs. Account locked for 30 minutes.")
+                cur.execute(
+                    "UPDATE staff_auth SET failed_pin_attempts=%s WHERE id=%s",
+                    (failed, sid),
+                )
+                conn.commit()
+                raise HTTPException(401, f"Wrong PIN. {PIN_ATTEMPTS_MAX - failed} attempts remaining.")
+            # Correct PIN → reset counter
+            cur.execute("UPDATE staff_auth SET failed_pin_attempts=0 WHERE id=%s", (sid,))
+        # else: first sign-in — no PIN yet; skip check
+
+        # Generate SMS code
+        code = generate_code()
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+        payload = json.dumps({
+            "staff_auth_id": sid,
+            "staff_id": staff_id,
+            "provider_id": provider_id,
+            "role": role,
+            "pin_set": pin_set,
+        })
+        cur.execute(
+            """INSERT INTO otp_codes (phone, code, purpose, payload, expires_at)
+               VALUES (%s, %s, 'staff_signin', %s, %s) RETURNING id""",
+            (body.phone, code, payload, expires_at),
+        )
+        otp_id = cur.fetchone()[0]
+        conn.commit()
+        sms = send_otp_sms(body.phone, code, "English")
+        return {
+            "otp_id": otp_id,
+            "action": "verify_sms",
+            "pin_set": pin_set,
+            "message": "SMS code sent. Enter the code to continue.",
+            **sms,
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback(); raise HTTPException(500, str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ---------- Step 2: verify SMS ----------
+
+@app.post("/staff/auth/verify", tags=["staff-auth"])
+def staff_auth_verify(body: RegisterVerify):
+    """Second factor: verify SMS code. If PIN not set → issue set-pin token.
+    Otherwise → issue JWT."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, code, purpose, payload, expires_at, used, attempts
+               FROM otp_codes WHERE id = %s""",
+            (body.otp_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "OTP not found")
+        otp_id, code, purpose, payload, expires_at, used, attempts = row
+
+        if purpose != "staff_signin":
+            raise HTTPException(400, "Wrong OTP purpose")
+        if used:
+            raise HTTPException(400, "OTP already used")
+        if attempts >= 5:
+            raise HTTPException(429, "Too many attempts")
+        if expires_at < datetime.now(timezone.utc):
+            raise HTTPException(400, "OTP expired")
+        if body.code != code:
+            cur.execute("UPDATE otp_codes SET attempts = attempts + 1 WHERE id = %s", (otp_id,))
+            conn.commit()
+            raise HTTPException(401, "Wrong code")
+
+        cur.execute("UPDATE otp_codes SET used = TRUE WHERE id = %s", (otp_id,))
+        conn.commit()
+
+        data = payload
+        staff_id = data["staff_id"]
+        provider_id = data["provider_id"]
+        role = data["role"]
+        pin_set = data["pin_set"]
+
+        if not pin_set:
+            # First sign-in: short-lived token to set PIN
+            token = create_token(staff_id, provider_id, role,
+                                 purpose="set_pin", ttl_min=JWT_SETPIN_TTL_MIN)
+            return {
+                "action": "set_pin_required",
+                "set_pin_token": token,
+                "staff_id": staff_id,
+                "message": "SMS verified. Choose a 6-digit PIN now.",
+            }
+        else:
+            token = create_token(staff_id, provider_id, role, purpose="staff_token")
+            return {
+                "action": "signed_in",
+                "token": token,
+                "staff_id": staff_id,
+                "provider_id": provider_id,
+                "role": role,
+            }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback(); raise HTTPException(500, str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ---------- Step 3: set PIN (first sign-in only) ----------
+
+class StaffSetPin(BaseModel):
+    set_pin_token: str
+    new_pin: str = Field(pattern=r"^\d{6}$")
+
+
+@app.post("/staff/auth/set-pin", tags=["staff-auth"])
+def staff_auth_set_pin(body: StaffSetPin):
+    """After SMS verify on first sign-in. Sets the 6-digit PIN and signs in."""
+    payload = verify_token(body.set_pin_token)
+    if not payload or payload.get("purpose") != "set_pin":
+        raise HTTPException(401, "Invalid or expired set-pin token")
+
+    staff_id = payload["staff_id"]
+    provider_id = payload["provider_id"]
+    role = payload["role"]
+
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT pin_set FROM staff_auth WHERE staff_id = %s", (staff_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Staff account not found")
+        if row[0]:
+            raise HTTPException(400, "PIN already set. Use sign-in.")
+
+        pin_hash = hash_pin(body.new_pin)
+        cur.execute(
+            """UPDATE staff_auth
+               SET pin_hash=%s, pin_set=TRUE,
+                   failed_pin_attempts=0, locked_until=NULL
+               WHERE staff_id=%s""",
+            (pin_hash, staff_id),
+        )
+        conn.commit()
+        token = create_token(staff_id, provider_id, role, purpose="staff_token")
+        return {
+            "action": "signed_in",
+            "token": token,
+            "staff_id": staff_id,
+            "provider_id": provider_id,
+            "role": role,
+            "message": "PIN set. Signed in.",
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback(); raise HTTPException(500, str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ---------- Admin PIN reset ----------
+
+class StaffResetPin(BaseModel):
+    staff_id: int
+
+
+@app.post("/staff/auth/reset-pin", tags=["staff-auth"])
+def staff_auth_reset_pin(
+    body: StaffResetPin,
+    caller: dict = Depends(get_current_staff),
+):
+    """Administrator resets a staff PIN. Never sees or sets the new PIN.
+    The staff member sets a new PIN at next sign-in."""
+    if caller["role"] != "Administrator":
+        raise HTTPException(403, "Only Administrators can reset PINs")
+
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT provider_id FROM staff_auth WHERE staff_id = %s",
+                    (body.staff_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Staff not found")
+        if row[0] != caller["provider_id"]:
+            raise HTTPException(403, "Cannot reset PIN for staff of another provider")
+
+        cur.execute(
+            """UPDATE staff_auth
+               SET pin_hash=NULL, pin_set=FALSE,
+                   failed_pin_attempts=0, locked_until=NULL
+               WHERE staff_id=%s""",
+            (body.staff_id,),
+        )
+        # Audit
+        cur.execute(
+            """INSERT INTO access_log
+               (patient_id, actor_id, actor_role, provider_id,
+                action, resource_type, resource_id)
+               VALUES (NULL, %s, %s, %s, 'pin_reset', 'staff', %s)""",
+            (caller["staff_id"], caller["role"], caller["provider_id"], body.staff_id),
+        )
+        conn.commit()
+        return {
+            "staff_id": body.staff_id,
+            "message": "PIN reset. Staff will choose a new PIN at next sign-in.",
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback(); raise HTTPException(500, str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ---------- Overrides: admin (or HMG officer) approves one-time sign-in ----------
+
+class StaffOverrideCreate(BaseModel):
+    staff_id: int
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@app.post("/staff/overrides", tags=["staff-auth"])
+def staff_override_create(
+    body: StaffOverrideCreate,
+    caller: dict = Depends(get_caller),
+):
+    """Admin of same provider approves one-time override for a staff member.
+    An administrator's own override needs HMG network officer."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT provider_id, role FROM staff_auth WHERE staff_id = %s",
+                    (body.staff_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Staff not found")
+        target_provider, target_role = row
+
+        if caller["role"] == "hmg_officer":
+            approver_type = "hmg_officer"
+        elif caller["role"] == "Administrator":
+            if caller["provider_id"] != target_provider:
+                raise HTTPException(403, "Cannot override staff of another provider")
+            if target_role == "Administrator":
+                raise HTTPException(403,
+                    "An administrator's own override needs an HMG network officer")
+            approver_type = "admin"
+        else:
+            raise HTTPException(403,
+                "Only Administrators or HMG officers can approve overrides")
+
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=OVERRIDE_TTL_MIN)
+        cur.execute(
+            """INSERT INTO staff_overrides
+               (staff_id, provider_id, approved_by, approver_type, reason, expires_at)
+               VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
+            (body.staff_id, target_provider, caller["staff_id"] or 0,
+             approver_type, body.reason, expires_at),
+        )
+        oid = cur.fetchone()[0]
+
+        # Audit into access_log
+        cur.execute(
+            """INSERT INTO access_log
+               (patient_id, actor_id, actor_role, provider_id,
+                action, resource_type, resource_id)
+               VALUES (NULL, %s, %s, %s, 'override_created', 'staff_override', %s)""",
+            (caller["staff_id"], caller["role"], target_provider, oid),
+        )
+        conn.commit()
+        return {
+            "override_id": oid,
+            "staff_id": body.staff_id,
+            "provider_id": target_provider,
+            "approved_by": caller["staff_id"],
+            "approver_type": approver_type,
+            "reason": body.reason,
+            "expires_at": str(expires_at),
+            "message": "Override active for 30 min. One sign-in.",
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback(); raise HTTPException(500, str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+class StaffOverrideSignIn(BaseModel):
+    phone: str = Field(min_length=5, max_length=20)
+    pin: str = Field(pattern=r"^\d{6}$")
+
+
+@app.post("/staff/auth/override-signin", tags=["staff-auth"])
+def staff_auth_override_signin(body: StaffOverrideSignIn):
+    """Sign in once with phone + PIN only, using an active override."""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, staff_id, provider_id, role, pin_hash, pin_set,
+                      failed_pin_attempts, locked_until
+               FROM staff_auth WHERE phone = %s""",
+            (body.phone,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Staff account not found")
+        sid, staff_id, provider_id, role, pin_hash, pin_set, failed, locked_until = row
+
+        if locked_until and locked_until > datetime.now(timezone.utc):
+            raise HTTPException(429, "Account locked")
+        if not pin_set:
+            raise HTTPException(400, "PIN not set. First sign-in needed.")
+        if not check_pin(body.pin, pin_hash):
+            failed += 1
+            if failed >= PIN_ATTEMPTS_MAX:
+                lock_until = datetime.now(timezone.utc) + timedelta(minutes=LOCKOUT_MINUTES)
+                cur.execute(
+                    "UPDATE staff_auth SET failed_pin_attempts=%s, locked_until=%s WHERE id=%s",
+                    (failed, lock_until, sid),
+                )
+                conn.commit()
+                raise HTTPException(429,
+                    "Too many wrong PINs. Account locked for 30 minutes.")
+            cur.execute("UPDATE staff_auth SET failed_pin_attempts=%s WHERE id=%s",
+                        (failed, sid))
+            conn.commit()
+            raise HTTPException(401, f"Wrong PIN. {PIN_ATTEMPTS_MAX - failed} attempts remaining.")
+
+        # PIN correct. Look for active unused, unexpired override.
+        cur.execute(
+            """SELECT id, approved_by, approver_type, reason, expires_at
+               FROM staff_overrides
+               WHERE staff_id = %s AND used_at IS NULL AND expires_at > NOW()
+               ORDER BY id DESC LIMIT 1""",
+            (staff_id,),
+        )
+        ov = cur.fetchone()
+        if not ov:
+            raise HTTPException(403, "No active override. Ask your administrator or use SMS code.")
+
+        override_id, ov_approver, ov_type, ov_reason, ov_expires = ov
+        cur.execute("UPDATE staff_overrides SET used_at = NOW() WHERE id = %s",
+                    (override_id,))
+        cur.execute("UPDATE staff_auth SET failed_pin_attempts=0 WHERE id=%s", (sid,))
+
+        token = create_token(staff_id, provider_id, role, purpose="staff_token")
+
+        # Audit override usage
+        cur.execute(
+            """INSERT INTO access_log
+               (patient_id, actor_id, actor_role, provider_id,
+                action, resource_type, resource_id)
+               VALUES (NULL, %s, %s, %s, 'override_used', 'staff_override', %s)""",
+            (staff_id, role, provider_id, override_id),
+        )
+        conn.commit()
+        return {
+            "action": "signed_in_via_override",
+            "token": token,
+            "staff_id": staff_id,
+            "provider_id": provider_id,
+            "role": role,
+            "override_id": override_id,
+            "approved_by": ov_approver,
+            "reason": ov_reason,
+            "message": "Signed in once via override. Override is now void.",
+        }
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback(); raise HTTPException(500, str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ---------- Override list (HMG network officer) ----------
+
+@app.get("/staff/overrides", tags=["staff-auth"])
+def staff_overrides_list(caller: dict = Depends(get_caller)):
+    """HMG network officer sees all overrides, newest first."""
+    if caller["role"] != "hmg_officer":
+        raise HTTPException(403, "HMG network officer only")
+
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, staff_id, provider_id, approved_by, approver_type,
+                      reason, created_at, expires_at, used_at
+               FROM staff_overrides ORDER BY created_at DESC LIMIT 200"""
+        )
+        rows = cur.fetchall()
+        now = datetime.now(timezone.utc)
+        result = []
+        for r in rows:
+            if r[8]:
+                status = "used"
+            elif r[7] < now:
+                status = "expired"
+            else:
+                status = "active"
+            result.append({
+                "id": r[0], "staff_id": r[1], "provider_id": r[2],
+                "approved_by": r[3], "approver_type": r[4], "reason": r[5],
+                "created_at": str(r[6]), "expires_at": str(r[7]),
+                "used_at": str(r[8]) if r[8] else None,
+                "status": status,
+            })
+        return {"count": len(result), "results": result}
     finally:
         cur.close(); conn.close()
